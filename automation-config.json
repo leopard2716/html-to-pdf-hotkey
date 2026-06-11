@@ -1,0 +1,51 @@
+{
+  "bindings": [],
+  "directBindings": [
+    {
+      "id": "direct-binding-1",
+      "hotkey": "Ctrl+Shift+1",
+      "hotkeyBinding": {
+        "modifiers": 6,
+        "virtualKey": 49
+      },
+      "filenameTemplate": "FrankMartiniResume",
+      "savePath": "D:\\work\\Frank",
+      "openAfterSave": true
+    },
+    {
+      "id": "direct-binding-2",
+      "hotkey": "Ctrl+Shift+2",
+      "hotkeyBinding": {
+        "modifiers": 6,
+        "virtualKey": 50
+      },
+      "filenameTemplate": "NoahHallResume",
+      "savePath": "D:\\work\\Noah",
+      "openAfterSave": true
+    },
+    {
+      "id": "direct-binding-3",
+      "hotkey": "Ctrl+Shift+3",
+      "hotkeyBinding": {
+        "modifiers": 6,
+        "virtualKey": 51
+      },
+      "filenameTemplate": "JesseDelorenzoResume",
+      "savePath": "D:\\work\\Jesse",
+      "openAfterSave": true
+    },
+    {
+      "id": "direct-binding-4",
+      "hotkey": "Ctrl+Shift+0",
+      "hotkeyBinding": {
+        "modifiers": 6,
+        "virtualKey": 48
+      },
+      "filenameTemplate": "ChatHistory",
+      "savePath": "D:\\work\\Frank\\Reinforce Labs\\Chat",
+      "openAfterSave": true
+    }
+  ],
+  "uploadBindings": [],
+  "automationEnabled": true
+}

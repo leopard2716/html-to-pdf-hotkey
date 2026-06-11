@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Clipboard HTML PDF Automator</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <main class="shell">
+      <section class="masthead">
+        <div class="hero-copy">
+          <p class="eyebrow">Clipboard HTML Automation</p>
+          <h1>Press a hotkey. Drop a PDF exactly where you are.</h1>
+          <p class="lede">
+            This station listens for global hotkeys, reads raw HTML from the
+            clipboard, and saves a Chromium-generated PDF into the active
+            Explorer folder, a configured direct-save path, or an upload
+            dialog. Each hotkey can write its own filename pattern.
+          </p>
+        </div>
+
+        <aside class="panel status-dock">
+          <div class="status-dock-head">
+            <span id="listener-badge" class="listener-badge listener-stopped">
+              Listener Stopped
+            </span>
+            <p id="automation-status" class="status-line" aria-live="polite">
+              Listener has not been started yet.
+            </p>
+          </div>
+
+          <div class="status-grid">
+            <div class="status-card">
+              <span class="status-label">Save Routes</span>
+              <strong id="save-binding-count" class="status-value">1</strong>
+            </div>
+            <div class="status-card">
+              <span class="status-label">Direct Routes</span>
+              <strong id="direct-binding-count" class="status-value">0</strong>
+            </div>
+            <div class="status-card">
+              <span class="status-label">Upload Routes</span>
+              <strong id="upload-binding-count" class="status-value">0</strong>
+            </div>
+            <div class="status-card">
+              <span class="status-label">Auto Start</span>
+              <strong id="auto-start-state" class="status-value">Enabled</strong>
+            </div>
+          </div>
+
+          <div class="status-summary">
+            <span class="status-label">Active Hotkeys</span>
+            <p id="hotkey-summary" class="summary-value">Ctrl+Alt+Shift+P</p>
+          </div>
+        </aside>
+      </section>
+
+      <section class="workspace">
+        <section class="panel config-panel">
+          <div class="panel-head">
+            <div>
+              <p class="section-kicker">Bindings</p>
+              <h2>Automation Routes</h2>
+              <p class="section-copy">
+                Keep the original save-only hotkeys, add direct-save routes for
+                fixed output folders, and add separate upload-dialog hotkeys
+                that save and immediately submit the file picker.
+              </p>
+            </div>
+          </div>
+
+          <section class="route-section">
+            <div class="route-head">
+              <div>
+                <p class="section-kicker">Legacy Flow</p>
+                <h3>Save-Only Hotkeys</h3>
+                <p class="route-copy">
+                  These hotkeys save the PDF into the active folder or dialog and
+                  stop there.
+                </p>
+              </div>
+
+              <button
+                id="add-binding-button"
+                type="button"
+                class="secondary utility-button"
+              >
+                Add Save Pair
+              </button>
+            </div>
+
+            <div id="automation-bindings" class="bindings-list"></div>
+          </section>
+
+          <section class="route-section route-section-direct">
+            <div class="route-head">
+              <div>
+                <p class="section-kicker">Direct Flow</p>
+                <h3>Configured Path Hotkeys</h3>
+                <p class="route-copy">
+                  These hotkeys save the PDF straight to a fixed folder path.
+                  No Explorer window or file dialog needs to be open.
+                </p>
+              </div>
+
+              <button
+                id="add-direct-binding-button"
+                type="button"
+                class="secondary utility-button"
+              >
+                Add Direct Pair
+              </button>
+            </div>
+
+            <div id="direct-automation-bindings" class="bindings-list"></div>
+          </section>
+
+          <section class="route-section route-section-upload">
+            <div class="route-head">
+              <div>
+                <p class="section-kicker">Upload Flow</p>
+                <h3>Upload-Dialog Hotkeys</h3>
+                <p class="route-copy">
+                  These hotkeys only work inside a Windows upload dialog. They
+                  save the PDF, refresh the dialog, fill the file name, and submit
+                  it automatically.
+                </p>
+              </div>
+
+              <button
+                id="add-upload-binding-button"
+                type="button"
+                class="secondary utility-button"
+              >
+                Add Upload Pair
+              </button>
+            </div>
+
+            <div id="upload-automation-bindings" class="bindings-list"></div>
+          </section>
+
+          <div class="settings-band">
+            <label class="toggle-row">
+              <input
+                id="automation-enabled"
+                name="automation-enabled"
+                type="checkbox"
+                checked
+              />
+              <span>Start the listener automatically when the app runs</span>
+            </label>
+
+            <div class="token-strip">
+              <span class="token-pill">{timestamp}</span>
+              <span class="token-pill">{date}</span>
+              <span class="token-pill">{time}</span>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button id="save-config-button" type="button" class="primary">
+              Save Config
+            </button>
+            <button id="start-listener-button" type="button" class="secondary">
+              Start Listener
+            </button>
+            <button id="stop-listener-button" type="button" class="ghost">
+              Stop Listener
+            </button>
+          </div>
+
+          <p id="dirty-state" class="footnote">Saved configuration is in sync.</p>
+        </section>
+
+        <aside class="panel guide-panel">
+          <div class="guide-block">
+            <p class="section-kicker">Operator Flow</p>
+            <h2>How To Use It</h2>
+            <ol class="guide-list">
+              <li>Copy raw HTML to the clipboard.</li>
+              <li>Press a direct-save hotkey to write into a fixed folder path from anywhere.</li>
+              <li>Focus an Explorer folder and press a save-only hotkey to save the PDF there.</li>
+              <li>Focus an upload file dialog and press an upload hotkey to save the PDF and submit the dialog automatically.</li>
+            </ol>
+          </div>
+
+          <div class="guide-block">
+            <p class="section-kicker">Rules</p>
+            <ul class="rule-list">
+              <li>Hotkeys must be unique across rows.</li>
+              <li>Supported keys: <code>Ctrl</code>, <code>Alt</code>, <code>Shift</code>, <code>Win</code>, plus <code>A-Z</code>, <code>0-9</code>, <code>F1-F24</code>.</li>
+              <li>Existing PDFs with the same filename are overwritten.</li>
+              <li>Direct-save hotkeys use the configured path and ignore the active window.</li>
+              <li>Direct-save hotkeys can optionally open the saved PDF after writing it.</li>
+              <li>Upload hotkeys only run inside a Windows file dialog.</li>
+              <li>Upload dialogs are refreshed before the saved PDF is submitted.</li>
+            </ul>
+          </div>
+
+          <div class="guide-block">
+            <p class="section-kicker">Output</p>
+            <p class="section-copy">
+              PDFs are generated through the local Chromium print engine, not a
+              template library.
+            </p>
+          </div>
+        </aside>
+      </section>
+    </main>
+  </body>
+</html>

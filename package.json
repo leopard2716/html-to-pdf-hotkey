@@ -1,0 +1,10 @@
+{
+  "name": "chromium-html-to-pdf-tool",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Paste raw HTML and export a PDF using Chrome's native print engine.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
