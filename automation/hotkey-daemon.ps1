@@ -13,6 +13,11 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
+$script:automationConfigDirectory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ConfigPath))
+$script:automationLogPath = Join-Path -Path (Join-Path -Path $script:automationConfigDirectory -ChildPath "logs") -ChildPath "automation-warnings-errors.jsonl"
+$script:clipboardLogPreviewLimit = 4096
+$script:currentHotkeyContext = $null
+
 Add-Type -ReferencedAssemblies @("System.dll", "System.Windows.Forms.dll") -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -66,6 +71,226 @@ public class HotkeyWindow : Form
     }
 }
 "@
+
+function ConvertTo-DiagnosticPreview {
+  param(
+    [AllowNull()][string]$Value,
+    [int]$Limit = $script:clipboardLogPreviewLimit
+  )
+
+  if ($null -eq $Value) {
+    return $null
+  }
+
+  if ($Value.Length -le $Limit) {
+    return $Value
+  }
+
+  return $Value.Substring(0, $Limit) + "...[truncated $($Value.Length - $Limit) chars]"
+}
+
+function Get-StringSha256 {
+  param(
+    [AllowNull()][string]$Value
+  )
+
+  if ($null -eq $Value) {
+    return $null
+  }
+
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Value)
+    return ([BitConverter]::ToString($sha256.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
+  }
+  finally {
+    $sha256.Dispose()
+  }
+}
+
+function Get-ActiveWindowDiagnosticSnapshot {
+  try {
+    $windowInfo = Get-ActiveWindowInfo
+    if ($null -eq $windowInfo) {
+      return $null
+    }
+
+    return [ordered]@{
+      foregroundClass = $windowInfo.ForegroundClass
+      rootClass = $windowInfo.RootClass
+      foregroundHandle = [int64]$windowInfo.ForegroundHandle
+      rootHandle = [int64]$windowInfo.RootHandle
+      rootOwnerHandle = [int64]$windowInfo.RootOwnerHandle
+      candidateHandles = @($windowInfo.CandidateHandles)
+    }
+  }
+  catch {
+    return [ordered]@{
+      readSucceeded = $false
+      errorMessage = $_.Exception.Message
+    }
+  }
+}
+
+function Get-ClipboardDiagnosticSnapshot {
+  $snapshot = [ordered]@{
+    readSucceeded = $false
+    errorMessage = $null
+    formats = @()
+  }
+
+  try {
+    $dataObject = [System.Windows.Forms.Clipboard]::GetDataObject()
+    if ($null -eq $dataObject) {
+      $snapshot.readSucceeded = $true
+      $snapshot.isEmpty = $true
+      return $snapshot
+    }
+
+    $formats = @($dataObject.GetFormats())
+    $plainText = Get-ClipboardDataString -DataObject $dataObject -Format ([System.Windows.Forms.DataFormats]::UnicodeText)
+    if ([string]::IsNullOrWhiteSpace($plainText)) {
+      $plainText = Get-ClipboardDataString -DataObject $dataObject -Format ([System.Windows.Forms.DataFormats]::Text)
+    }
+
+    $htmlFormat = Get-ClipboardDataString -DataObject $dataObject -Format ([System.Windows.Forms.DataFormats]::Html)
+    $htmlText = Convert-ClipboardHtmlFormatToHtmlText -HtmlFormat $htmlFormat
+    $candidateHtml = if (-not [string]::IsNullOrWhiteSpace($plainText)) { $plainText } else { $htmlText }
+
+    $snapshot.readSucceeded = $true
+    $snapshot.formats = $formats
+    $snapshot.hasPlainText = -not [string]::IsNullOrWhiteSpace($plainText)
+    $snapshot.plainTextLength = if ($null -eq $plainText) { 0 } else { $plainText.Length }
+    $snapshot.plainTextSha256 = Get-StringSha256 -Value $plainText
+    $snapshot.plainTextPreview = ConvertTo-DiagnosticPreview -Value $plainText
+    $snapshot.hasHtmlFormat = -not [string]::IsNullOrWhiteSpace($htmlFormat)
+    $snapshot.htmlFormatLength = if ($null -eq $htmlFormat) { 0 } else { $htmlFormat.Length }
+    $snapshot.htmlFragmentLength = if ($null -eq $htmlText) { 0 } else { $htmlText.Length }
+    $snapshot.htmlFragmentSha256 = Get-StringSha256 -Value $htmlText
+    $snapshot.htmlFragmentPreview = ConvertTo-DiagnosticPreview -Value $htmlText
+    $snapshot.looksLikeHtml = Test-LooksLikeHtmlText -Text $candidateHtml
+  }
+  catch {
+    $snapshot.errorMessage = $_.Exception.Message
+  }
+
+  return $snapshot
+}
+
+function Copy-DiagnosticProperties {
+  param(
+    $Source,
+    [System.Collections.Specialized.OrderedDictionary]$Target
+  )
+
+  if ($null -eq $Source) {
+    return
+  }
+
+  if ($Source -is [System.Collections.IDictionary]) {
+    foreach ($key in $Source.Keys) {
+      $Target[[string]$key] = $Source[$key]
+    }
+
+    return
+  }
+
+  foreach ($property in $Source.PSObject.Properties) {
+    $Target[$property.Name] = $property.Value
+  }
+}
+
+function New-DiagnosticContext {
+  param(
+    $AdditionalContext
+  )
+
+  $context = [ordered]@{}
+  Copy-DiagnosticProperties -Source $script:currentHotkeyContext -Target $context
+  Copy-DiagnosticProperties -Source $AdditionalContext -Target $context
+  $context.activeWindow = Get-ActiveWindowDiagnosticSnapshot
+  return $context
+}
+
+function Get-AutomationEventCause {
+  param(
+    [string]$Type,
+    [string]$Message
+  )
+
+  if ($Message -match "Clipboard is temporarily unavailable") {
+    return "Windows clipboard could not be opened after retries. Another app is likely still copying data or holding the clipboard lock."
+  }
+
+  if ($Message -match "Clipboard does not contain raw HTML text") {
+    return "The clipboard was readable, but it did not contain usable raw HTML text or Windows HTML Format data."
+  }
+
+  if ($Message -match "Upload hotkey only works") {
+    return "An upload hotkey was pressed while the active window was not a Windows file dialog."
+  }
+
+  if ($Message -match "Open a Windows Explorer folder") {
+    return "The listener could not resolve a target folder from the active Explorer window or file dialog."
+  }
+
+  if ($Message -match "Unable to register hotkey") {
+    return "Windows rejected the global hotkey registration, usually because another process already owns that shortcut."
+  }
+
+  if ($Message -match "could not be opened") {
+    return "The PDF was saved, but Windows could not open it through the default associated application."
+  }
+
+  if ($Type -eq "error") {
+    return "An exception occurred while handling the automation request. See exception context and clipboard snapshot for likely input-related causes."
+  }
+
+  return "The automation listener reported a warning during hotkey handling."
+}
+
+function Write-AutomationDiagnosticLog {
+  param(
+    [string]$Level,
+    [string]$Message,
+    [AllowNull()][string]$Cause,
+    $Context,
+    [switch]$IncludeClipboard
+  )
+
+  if ($Level -ne "warning" -and $Level -ne "error") {
+    return
+  }
+
+  $resolvedCause = $Cause
+  if ([string]::IsNullOrWhiteSpace($resolvedCause)) {
+    $resolvedCause = Get-AutomationEventCause -Type $Level -Message $Message
+  }
+
+  $entry = [ordered]@{
+    timestamp = (Get-Date).ToString("o")
+    source = "hotkey-daemon"
+    level = $Level
+    message = $Message
+    cause = $resolvedCause
+    context = New-DiagnosticContext -AdditionalContext $Context
+  }
+
+  if ($IncludeClipboard) {
+    $entry.clipboard = Get-ClipboardDiagnosticSnapshot
+  }
+
+  try {
+    $logDirectory = [System.IO.Path]::GetDirectoryName($script:automationLogPath)
+    if (-not (Test-Path -LiteralPath $logDirectory -PathType Container)) {
+      New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+    }
+
+    ($entry | ConvertTo-Json -Depth 12 -Compress) | Add-Content -LiteralPath $script:automationLogPath -Encoding UTF8
+  }
+  catch {
+  }
+}
 
 function Get-WindowClassName {
   param(
@@ -399,26 +624,182 @@ function Get-FolderPathFromDialogShortcut {
   return Resolve-FolderPathCandidate -Value $candidate
 }
 
-function Get-ClipboardTextSafely {
-  for ($attempt = 1; $attempt -le 5; $attempt++) {
-    try {
-      if ([System.Windows.Forms.Clipboard]::ContainsText()) {
-        return [System.Windows.Forms.Clipboard]::GetText()
-      }
+function Get-ClipboardDataString {
+  param(
+    $DataObject,
+    [string]$Format
+  )
 
-      return $null
-    }
-    catch {
-      if ($attempt -eq 5) {
-        Write-ListenerMessage -Type "warning" -Message "Clipboard is temporarily unavailable. Try again in a moment."
-        return $null
-      }
+  if ($null -eq $DataObject -or [string]::IsNullOrWhiteSpace($Format)) {
+    return $null
+  }
 
-      Start-Sleep -Milliseconds 100
-    }
+  if (-not $DataObject.GetDataPresent($Format)) {
+    return $null
+  }
+
+  $value = $DataObject.GetData($Format)
+  if ($value -is [string]) {
+    return $value
+  }
+
+  if ($null -ne $value) {
+    return [string]$value
   }
 
   return $null
+}
+
+function Get-ClipboardHtmlOffset {
+  param(
+    [string]$HtmlFormat,
+    [string]$Name
+  )
+
+  $match = [regex]::Match($HtmlFormat, "(?m)^$([regex]::Escape($Name)):(\d+)")
+  if (-not $match.Success) {
+    return $null
+  }
+
+  return [int]$match.Groups[1].Value
+}
+
+function Convert-ClipboardHtmlFormatToHtmlText {
+  param(
+    [AllowNull()][string]$HtmlFormat
+  )
+
+  if ([string]::IsNullOrWhiteSpace($HtmlFormat)) {
+    return $null
+  }
+
+  $startMarker = "<!--StartFragment-->"
+  $endMarker = "<!--EndFragment-->"
+  $startMarkerIndex = $HtmlFormat.IndexOf($startMarker, [System.StringComparison]::OrdinalIgnoreCase)
+  $endMarkerIndex = $HtmlFormat.IndexOf($endMarker, [System.StringComparison]::OrdinalIgnoreCase)
+
+  if ($startMarkerIndex -ge 0 -and $endMarkerIndex -gt $startMarkerIndex) {
+    $startIndex = $startMarkerIndex + $startMarker.Length
+    return $HtmlFormat.Substring($startIndex, $endMarkerIndex - $startIndex).Trim()
+  }
+
+  $startFragment = Get-ClipboardHtmlOffset -HtmlFormat $HtmlFormat -Name "StartFragment"
+  $endFragment = Get-ClipboardHtmlOffset -HtmlFormat $HtmlFormat -Name "EndFragment"
+
+  if (
+    $null -ne $startFragment -and
+    $null -ne $endFragment -and
+    $startFragment -ge 0 -and
+    $endFragment -gt $startFragment -and
+    $endFragment -le $HtmlFormat.Length
+  ) {
+    return $HtmlFormat.Substring($startFragment, $endFragment - $startFragment).Trim()
+  }
+
+  $startHtml = Get-ClipboardHtmlOffset -HtmlFormat $HtmlFormat -Name "StartHTML"
+  $endHtml = Get-ClipboardHtmlOffset -HtmlFormat $HtmlFormat -Name "EndHTML"
+
+  if ($null -ne $startHtml -and $startHtml -ge 0 -and $startHtml -lt $HtmlFormat.Length) {
+    if ($null -ne $endHtml -and $endHtml -gt $startHtml -and $endHtml -le $HtmlFormat.Length) {
+      return $HtmlFormat.Substring($startHtml, $endHtml - $startHtml).Trim()
+    }
+
+    return $HtmlFormat.Substring($startHtml).Trim()
+  }
+
+  return $HtmlFormat.Trim()
+}
+
+function Test-LooksLikeHtmlText {
+  param(
+    [AllowNull()][string]$Text
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Text)) {
+    return $false
+  }
+
+  return $Text -match '(?is)<\s*(?:!doctype|html|head|body|style|div|section|article|main|table|p|span|h[1-6]|ul|ol|li|br|img|a)\b|</\s*[a-z][a-z0-9:-]*\s*>'
+}
+
+function New-ClipboardReadResult {
+  param(
+    [bool]$Succeeded,
+    [AllowNull()][string]$Text,
+    [AllowNull()][string]$ErrorMessage
+  )
+
+  return [pscustomobject]@{
+    Succeeded = $Succeeded
+    Text = $Text
+    ErrorMessage = $ErrorMessage
+  }
+}
+
+function Read-ClipboardHtmlTextSafely {
+  param(
+    [switch]$Quiet
+  )
+
+  $lastErrorMessage = $null
+
+  for ($attempt = 1; $attempt -le 12; $attempt++) {
+    try {
+      $dataObject = [System.Windows.Forms.Clipboard]::GetDataObject()
+      if ($null -eq $dataObject) {
+        return New-ClipboardReadResult -Succeeded $true -Text $null -ErrorMessage $null
+      }
+
+      $plainText = Get-ClipboardDataString -DataObject $dataObject -Format ([System.Windows.Forms.DataFormats]::UnicodeText)
+      if ([string]::IsNullOrWhiteSpace($plainText)) {
+        $plainText = Get-ClipboardDataString -DataObject $dataObject -Format ([System.Windows.Forms.DataFormats]::Text)
+      }
+
+      $htmlFormat = Get-ClipboardDataString -DataObject $dataObject -Format ([System.Windows.Forms.DataFormats]::Html)
+      $htmlText = Convert-ClipboardHtmlFormatToHtmlText -HtmlFormat $htmlFormat
+
+      if (-not [string]::IsNullOrWhiteSpace($plainText) -and (Test-LooksLikeHtmlText -Text $plainText)) {
+        return New-ClipboardReadResult -Succeeded $true -Text $plainText -ErrorMessage $null
+      }
+
+      if (-not [string]::IsNullOrWhiteSpace($htmlText)) {
+        return New-ClipboardReadResult -Succeeded $true -Text $htmlText -ErrorMessage $null
+      }
+
+      return New-ClipboardReadResult -Succeeded $true -Text $plainText -ErrorMessage $null
+    }
+    catch {
+      $lastErrorMessage = $_.Exception.Message
+
+      if ($attempt -lt 12) {
+        Start-Sleep -Milliseconds 150
+      }
+    }
+  }
+
+  if (-not $Quiet) {
+    Write-ListenerMessage `
+      -Type "warning" `
+      -Message "Clipboard is temporarily unavailable. Try again in a moment." `
+      -Cause "Windows clipboard could not be opened after 12 read attempts. Last exception: $lastErrorMessage" `
+      -Context @{
+        attempts = 12
+        lastClipboardError = $lastErrorMessage
+        operation = "read clipboard HTML"
+      } `
+      -IncludeClipboard
+  }
+
+  return New-ClipboardReadResult -Succeeded $false -Text $null -ErrorMessage $lastErrorMessage
+}
+
+function Get-ClipboardTextSafely {
+  param(
+    [switch]$Quiet
+  )
+
+  $result = Read-ClipboardHtmlTextSafely -Quiet:$Quiet
+  return $result.Text
 }
 
 function Set-ClipboardTextSafely {
@@ -440,7 +821,18 @@ function Set-ClipboardTextSafely {
     catch {
       if ($attempt -eq 5) {
         if (-not $Quiet) {
-          Write-ListenerMessage -Type "warning" -Message "Clipboard is temporarily unavailable. Try again in a moment."
+          Write-ListenerMessage `
+            -Type "warning" `
+            -Message "Clipboard is temporarily unavailable. Try again in a moment." `
+            -Cause "Windows clipboard could not be opened for writing after 5 attempts. Last exception: $($_.Exception.Message)" `
+            -Context @{
+              attempts = 5
+              operation = "set clipboard text"
+              requestedTextLength = $value.Length
+              requestedTextSha256 = Get-StringSha256 -Value $value
+              requestedTextPreview = ConvertTo-DiagnosticPreview -Value $value
+            } `
+            -IncludeClipboard
         }
 
         return $false
@@ -612,11 +1004,23 @@ function Show-ListenerNotification {
 function Write-ListenerMessage {
   param(
     [string]$Type,
-    [string]$Message
+    [string]$Message,
+    [AllowNull()][string]$Cause,
+    $Context,
+    [switch]$IncludeClipboard
   )
 
   [Console]::Out.WriteLine("$Type|$Message")
   [Console]::Out.Flush()
+
+  if ($Type -eq "warning" -or $Type -eq "error") {
+    Write-AutomationDiagnosticLog `
+      -Level $Type `
+      -Message $Message `
+      -Cause $Cause `
+      -Context $Context `
+      -IncludeClipboard:$IncludeClipboard
+  }
 
   if ($Type -eq "pressed") {
     $script:pendingHotkeyAlert = $Message
@@ -729,8 +1133,24 @@ function Get-ConfiguredBindings {
   return $bindings
 }
 
-$config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
-$bindings = Get-ConfiguredBindings -Config $config
+try {
+  $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+  $bindings = Get-ConfiguredBindings -Config $config
+}
+catch {
+  Write-AutomationDiagnosticLog `
+    -Level "error" `
+    -Message $_.Exception.Message `
+    -Cause "The automation listener could not read or validate automation-config.json." `
+    -Context @{
+      configPath = $ConfigPath
+      exceptionType = $_.Exception.GetType().FullName
+      scriptStackTrace = $_.ScriptStackTrace
+    }
+
+  throw
+}
+
 $window = New-Object HotkeyWindow
 $null = $window.CreateControl()
 $script:hotkeyBindingMap = @{}
@@ -738,6 +1158,7 @@ $script:registeredHotkeyIds = @()
 $script:isBusy = $false
 $script:notifyIcon = $null
 $script:pendingHotkeyAlert = $null
+$script:currentHotkeyContext = $null
 Initialize-NotificationIcon
 
 for ($index = 0; $index -lt $bindings.Count; $index += 1) {
@@ -755,8 +1176,20 @@ for ($index = 0; $index -lt $bindings.Count; $index += 1) {
       [HotkeyWindow]::UnregisterHotKey($window.Handle, $registeredHotkeyId) | Out-Null
     }
 
-    Show-ListenerNotification -Type "error" -Message "Unable to register hotkey $($binding.Hotkey). It may already be in use."
-    throw "Unable to register hotkey $($binding.Hotkey). It may already be in use."
+    $message = "Unable to register hotkey $($binding.Hotkey). It may already be in use."
+    Write-AutomationDiagnosticLog `
+      -Level "error" `
+      -Message $message `
+      -Cause "Windows rejected RegisterHotKey for this binding. Another process likely owns the shortcut, or the binding metadata is invalid." `
+      -Context @{
+        hotkey = $binding.Hotkey
+        mode = $binding.Mode
+        modifiers = $binding.HotkeyBinding.modifiers
+        virtualKey = $binding.HotkeyBinding.virtualKey
+      }
+
+    Show-ListenerNotification -Type "error" -Message $message
+    throw $message
   }
 
   $script:hotkeyBindingMap[$hotkeyId] = $binding
@@ -787,22 +1220,50 @@ $window.add_HotKeyPressed({
   try {
     $binding = $script:hotkeyBindingMap[[int]$eventArgs.HotKeyId]
     if ($null -eq $binding) {
-      Write-ListenerMessage -Type "warning" -Message "Received an unknown hotkey event."
+      Write-ListenerMessage `
+        -Type "warning" `
+        -Message "Received an unknown hotkey event." `
+        -Cause "Windows delivered a hotkey id that is not present in the active listener binding map." `
+        -Context @{ hotkeyId = [int]$eventArgs.HotKeyId }
       return
+    }
+
+    $script:currentHotkeyContext = [ordered]@{
+      hotkey = $binding.Hotkey
+      mode = $binding.Mode
+      filenameTemplate = $binding.FilenameTemplate
+      savePath = $binding.SavePath
+      openAfterSave = $binding.OpenAfterSave
     }
 
     Write-ListenerMessage -Type "pressed" -Message $binding.Hotkey
 
     if ($binding.Mode -eq "upload" -and -not (Test-IsFileDialog -WindowInfo (Get-ActiveWindowInfo))) {
-      Write-ListenerMessage -Type "warning" -Message "Upload hotkey only works while a Windows file dialog is focused."
+      Write-ListenerMessage `
+        -Type "warning" `
+        -Message "Upload hotkey only works while a Windows file dialog is focused." `
+        -Cause "The upload route requires a focused Windows file dialog so the saved PDF can be submitted."
       return
     }
 
-    $html = Get-ClipboardTextSafely
-    if ([string]::IsNullOrWhiteSpace($html)) {
-      Write-ListenerMessage -Type "warning" -Message "Clipboard does not contain raw HTML text."
+    $clipboardResult = Read-ClipboardHtmlTextSafely
+    if (-not $clipboardResult.Succeeded) {
       return
     }
+
+    $html = $clipboardResult.Text
+    if ([string]::IsNullOrWhiteSpace($html)) {
+      Write-ListenerMessage `
+        -Type "warning" `
+        -Message "Clipboard does not contain raw HTML text." `
+        -Cause "The clipboard was readable, but no usable raw HTML or Windows HTML Format fragment was found." `
+        -Context @{ operation = "read clipboard HTML" } `
+        -IncludeClipboard
+      return
+    }
+
+    $script:currentHotkeyContext["clipboardHtmlLength"] = $html.Length
+    $script:currentHotkeyContext["clipboardHtmlSha256"] = Get-StringSha256 -Value $html
 
     if ($binding.Mode -eq "direct") {
       $folderPath = [string]$binding.SavePath
@@ -810,10 +1271,15 @@ $window.add_HotKeyPressed({
     else {
       $folderPath = Get-TargetFolderPath -ClipboardText $html
       if ([string]::IsNullOrWhiteSpace($folderPath)) {
-        Write-ListenerMessage -Type "warning" -Message "Open a Windows Explorer folder or a Windows file dialog before pressing the hotkey."
+        Write-ListenerMessage `
+          -Type "warning" `
+          -Message "Open a Windows Explorer folder or a Windows file dialog before pressing the hotkey." `
+          -Cause "The listener could not map the currently focused window to a filesystem folder."
         return
       }
     }
+
+    $script:currentHotkeyContext["folderPath"] = $folderPath
 
     $payload = @{
       html = $html
@@ -846,7 +1312,14 @@ $window.add_HotKeyPressed({
           Invoke-Item -LiteralPath $response.path
         }
         catch {
-          Write-ListenerMessage -Type "warning" -Message "PDF was saved to $($response.path), but could not be opened: $($_.Exception.Message)"
+          Write-ListenerMessage `
+            -Type "warning" `
+            -Message "PDF was saved to $($response.path), but could not be opened: $($_.Exception.Message)" `
+            -Cause "The PDF export succeeded, but Windows failed to open the saved file through the default PDF handler." `
+            -Context @{
+              savedPdfPath = $response.path
+              openError = $_.Exception.Message
+            }
           return
         }
       }
@@ -859,9 +1332,18 @@ $window.add_HotKeyPressed({
     }
   }
   catch {
-    Write-ListenerMessage -Type "error" -Message $_.Exception.Message
+    Write-ListenerMessage `
+      -Type "error" `
+      -Message $_.Exception.Message `
+      -Cause "An exception occurred while the listener was processing the hotkey request." `
+      -Context @{
+        exceptionType = $_.Exception.GetType().FullName
+        scriptStackTrace = $_.ScriptStackTrace
+      } `
+      -IncludeClipboard
   }
   finally {
+    $script:currentHotkeyContext = $null
     $script:isBusy = $false
   }
 })

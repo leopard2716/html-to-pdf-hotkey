@@ -470,6 +470,93 @@ button:disabled {
   gap: 12px;
 }
 
+.log-head {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.log-path {
+  margin: 0;
+  color: var(--muted);
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.log-list {
+  display: grid;
+  gap: 10px;
+  max-height: 480px;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.log-entry {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-left-width: 4px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.log-warning {
+  border-left-color: #ffd47d;
+}
+
+.log-error {
+  border-left-color: var(--danger);
+}
+
+.log-meta,
+.log-message,
+.log-cause,
+.empty-log {
+  margin: 0;
+}
+
+.log-meta {
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+}
+
+.log-message {
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.log-cause,
+.empty-log {
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.log-details summary {
+  width: fit-content;
+  color: var(--accent-2);
+  cursor: pointer;
+}
+
+.log-details pre {
+  max-height: 260px;
+  margin: 10px 0 0;
+  overflow: auto;
+  padding: 12px;
+  color: #d9f3ef;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.24);
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .guide-list,
 .rule-list {
   padding-left: 18px;
@@ -508,6 +595,7 @@ button:disabled {
 
   .panel-head,
   .route-head,
+  .log-head,
   .binding-topline,
   .settings-band,
   .action-bar {
@@ -516,6 +604,7 @@ button:disabled {
 
   .panel-head,
   .route-head,
+  .log-head,
   .binding-topline,
   .settings-band,
   .action-bar {

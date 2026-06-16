@@ -1,6 +1,7 @@
 const http = require("node:http");
 const { promisify } = require("node:util");
 const { execFile, spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
@@ -13,8 +14,11 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
 const CONFIG_PATH = path.join(__dirname, "automation-config.json");
 const HOTKEY_DAEMON_PATH = path.join(__dirname, "automation", "hotkey-daemon.ps1");
+const LOG_DIR = path.join(__dirname, "logs");
+const AUTOMATION_LOG_PATH = path.join(LOG_DIR, "automation-warnings-errors.jsonl");
 const POWERSHELL_PATH =
   "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const LOG_PREVIEW_CHARS = 4096;
 
 const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
@@ -88,6 +92,149 @@ function sendJson(response, statusCode, payload) {
     "Content-Type": "application/json; charset=utf-8"
   });
   response.end(JSON.stringify(payload));
+}
+
+function createTextPreview(value, limit = LOG_PREVIEW_CHARS) {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  if (value.length <= limit) {
+    return value;
+  }
+
+  return `${value.slice(0, limit)}...[truncated ${value.length - limit} chars]`;
+}
+
+function createSha256(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function serializeError(error) {
+  if (!error) {
+    return null;
+  }
+
+  return {
+    name: error.name,
+    message: error.message,
+    code: error.code,
+    statusCode: error.statusCode,
+    stack: error.stack
+  };
+}
+
+function getServerErrorCause(error, fallbackMessage) {
+  const message = error?.message || fallbackMessage || "";
+
+  if (message.includes("No Chromium browser was found")) {
+    return "The server could not find Chrome or Edge. Set CHROME_PATH if Chromium is installed in a custom location.";
+  }
+
+  if (message.includes("HTML input is required")) {
+    return "The export request reached the server without usable HTML content.";
+  }
+
+  if (message.includes("Target Explorer folder was not found")) {
+    return "The folder path sent by the automation listener does not exist or is not a directory.";
+  }
+
+  if (error?.statusCode === 400) {
+    return "The request data did not pass validation.";
+  }
+
+  if (error?.code === "ENOENT") {
+    return "A required file or folder path was not found.";
+  }
+
+  if (error?.code === "EACCES" || error?.code === "EPERM") {
+    return "Windows denied access to a file or folder needed by the operation.";
+  }
+
+  if (message.includes("timed out")) {
+    return "The Chromium PDF generation process did not finish within the configured timeout.";
+  }
+
+  return "A server-side exception occurred while processing the request.";
+}
+
+async function appendAutomationDiagnosticLog(entry) {
+  await fs.mkdir(LOG_DIR, { recursive: true });
+  await fs.appendFile(
+    AUTOMATION_LOG_PATH,
+    `${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      source: "server",
+      ...entry
+    })}\n`,
+    "utf8"
+  );
+}
+
+async function logServerError(error, message, context = {}) {
+  console.error(error);
+
+  try {
+    await appendAutomationDiagnosticLog({
+      level: "error",
+      message: error?.message || message,
+      cause: getServerErrorCause(error, message),
+      error: serializeError(error),
+      context
+    });
+  } catch (logError) {
+    console.error(logError);
+  }
+}
+
+async function logServerWarning(message, cause, context = {}) {
+  try {
+    await appendAutomationDiagnosticLog({
+      level: "warning",
+      message,
+      cause,
+      context
+    });
+  } catch (logError) {
+    console.error(logError);
+  }
+}
+
+async function readAutomationDiagnosticLogs(limit = 50) {
+  let rawLog = "";
+
+  try {
+    rawLog = await fs.readFile(AUTOMATION_LOG_PATH, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return [];
+    }
+
+    throw error;
+  }
+
+  return rawLog
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .slice(-limit)
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return {
+          timestamp: null,
+          source: "server",
+          level: "error",
+          message: "Unable to parse automation log line.",
+          raw: line
+        };
+      }
+    })
+    .reverse();
 }
 
 function sanitizeFilename(input) {
@@ -354,6 +501,7 @@ function normalizeAutomationConfig(input) {
 async function ensureAutomationDirectory() {
   await fs.mkdir(path.dirname(CONFIG_PATH), { recursive: true });
   await fs.mkdir(path.dirname(HOTKEY_DAEMON_PATH), { recursive: true });
+  await fs.mkdir(LOG_DIR, { recursive: true });
 }
 
 async function readAutomationConfig() {
@@ -368,6 +516,15 @@ async function readAutomationConfig() {
     if (error.code !== "ENOENT" && error.statusCode !== 400) {
       console.error(error);
     }
+
+    await logServerWarning(
+      "Automation config could not be read; default config was written.",
+      getServerErrorCause(error, "Unable to read automation config."),
+      {
+        configPath: CONFIG_PATH,
+        error: serializeError(error)
+      }
+    );
 
     const defaultConfig = normalizeAutomationConfig(DEFAULT_AUTOMATION_CONFIG);
     await writeAutomationConfig(defaultConfig);
@@ -433,6 +590,15 @@ function attachAutomationOutput(stream, isErrorStream) {
       } else if (isErrorStream) {
         updateAutomationStatus(line, true);
         logAutomationEvent(line, true);
+        void appendAutomationDiagnosticLog({
+          level: "error",
+          message: line,
+          cause: "The PowerShell automation listener wrote to stderr before a structured status line was available.",
+          context: {
+            stream: "stderr",
+            daemonPath: HOTKEY_DAEMON_PATH
+          }
+        }).catch((error) => console.error(error));
       } else {
         updateAutomationStatus(line);
         logAutomationEvent(line);
@@ -493,6 +659,16 @@ async function startAutomationDaemon(options = {}) {
     automationStatus.pid = null;
     automationProcess = null;
     updateAutomationStatus(`Failed to start listener: ${error.message}`, true);
+    void appendAutomationDiagnosticLog({
+      level: "error",
+      message: `Failed to start listener: ${error.message}`,
+      cause: getServerErrorCause(error, "Failed to start listener."),
+      error: serializeError(error),
+      context: {
+        daemonPath: HOTKEY_DAEMON_PATH,
+        powershellPath: POWERSHELL_PATH
+      }
+    }).catch((logError) => console.error(logError));
   });
 
   child.on("exit", (code) => {
@@ -510,6 +686,15 @@ async function startAutomationDaemon(options = {}) {
       `Listener exited unexpectedly with code ${code ?? "unknown"}.`,
       true
     );
+    void appendAutomationDiagnosticLog({
+      level: "error",
+      message: `Listener exited unexpectedly with code ${code ?? "unknown"}.`,
+      cause: "The PowerShell automation listener process stopped without a requested shutdown.",
+      context: {
+        exitCode: code,
+        daemonPath: HOTKEY_DAEMON_PATH
+      }
+    }).catch((error) => console.error(error));
   });
 
   return automationStatus;
@@ -702,7 +887,11 @@ async function serveStaticFile(requestPath, response) {
       return;
     }
 
-    console.error(error);
+    await logServerError(error, "Unable to read the requested file.", {
+      route: "static",
+      requestPath,
+      targetPath
+    });
     sendJson(response, 500, { error: "Unable to read the requested file." });
   }
 }
@@ -714,9 +903,37 @@ const server = http.createServer(async (request, response) => {
     try {
       sendJson(response, 200, await readAutomationConfig());
     } catch (error) {
-      console.error(error);
+      await logServerError(error, "Unable to read automation config.", {
+        method: request.method,
+        route: requestUrl.pathname
+      });
       sendJson(response, error.statusCode ?? 500, {
         error: error.message || "Unable to read automation config."
+      });
+    }
+    return;
+  }
+
+  if (request.method === "GET" && requestUrl.pathname === "/api/automation/logs") {
+    try {
+      const requestedLimit = Number.parseInt(
+        requestUrl.searchParams.get("limit") ?? "50",
+        10
+      );
+      const limit = Number.isFinite(requestedLimit)
+        ? Math.min(Math.max(requestedLimit, 1), 200)
+        : 50;
+      sendJson(response, 200, {
+        path: AUTOMATION_LOG_PATH,
+        entries: await readAutomationDiagnosticLogs(limit)
+      });
+    } catch (error) {
+      await logServerError(error, "Unable to read automation logs.", {
+        method: request.method,
+        route: requestUrl.pathname
+      });
+      sendJson(response, error.statusCode ?? 500, {
+        error: error.message || "Unable to read automation logs."
       });
     }
     return;
@@ -728,8 +945,9 @@ const server = http.createServer(async (request, response) => {
   }
 
   if (request.method === "POST" && requestUrl.pathname === "/api/automation/config") {
+    let body = null;
     try {
-      const body = await readJsonBody(request);
+      body = await readJsonBody(request);
       const config = await writeAutomationConfig(body);
 
       if (automationProcess) {
@@ -742,7 +960,11 @@ const server = http.createServer(async (request, response) => {
 
       sendJson(response, 200, config);
     } catch (error) {
-      console.error(error);
+      await logServerError(error, "Unable to save automation config.", {
+        method: request.method,
+        route: requestUrl.pathname,
+        configKeys: body && typeof body === "object" ? Object.keys(body) : []
+      });
       sendJson(response, error.statusCode ?? 500, {
         error: error.message || "Unable to save automation config."
       });
@@ -754,7 +976,10 @@ const server = http.createServer(async (request, response) => {
     try {
       sendJson(response, 200, await startAutomationDaemon());
     } catch (error) {
-      console.error(error);
+      await logServerError(error, "Unable to start listener.", {
+        method: request.method,
+        route: requestUrl.pathname
+      });
       sendJson(response, error.statusCode ?? 500, {
         error: error.message || "Unable to start listener."
       });
@@ -766,7 +991,10 @@ const server = http.createServer(async (request, response) => {
     try {
       sendJson(response, 200, await stopAutomationDaemon());
     } catch (error) {
-      console.error(error);
+      await logServerError(error, "Unable to stop listener.", {
+        method: request.method,
+        route: requestUrl.pathname
+      });
       sendJson(response, error.statusCode ?? 500, {
         error: error.message || "Unable to stop listener."
       });
@@ -778,16 +1006,30 @@ const server = http.createServer(async (request, response) => {
     request.method === "POST" &&
     requestUrl.pathname === "/api/automation/clipboard-export"
   ) {
+    let body = null;
+    let html = "";
+    let folderPath = "";
+    let filenameTemplate = "";
+
     try {
-      const body = await readJsonBody(request);
-      const html = typeof body.html === "string" ? body.html : "";
-      const folderPath = typeof body.folderPath === "string" ? body.folderPath : "";
-      const filenameTemplate =
+      body = await readJsonBody(request);
+      html = typeof body.html === "string" ? body.html : "";
+      folderPath = typeof body.folderPath === "string" ? body.folderPath : "";
+      filenameTemplate =
         typeof body.filenameTemplate === "string" ? body.filenameTemplate : "";
       const outputPath = await savePdfToFolder(html, folderPath, filenameTemplate);
       sendJson(response, 200, { path: outputPath });
     } catch (error) {
-      console.error(error);
+      await logServerError(error, "Clipboard export failed.", {
+        method: request.method,
+        route: requestUrl.pathname,
+        folderPath,
+        filenameTemplate,
+        clipboardHtmlLength: html.length,
+        clipboardHtmlSha256: createSha256(html),
+        clipboardHtmlPreview: createTextPreview(html),
+        bodyKeys: body && typeof body === "object" ? Object.keys(body) : []
+      });
       sendJson(response, error.statusCode ?? 500, {
         error: error.message || "Clipboard export failed."
       });
@@ -796,10 +1038,14 @@ const server = http.createServer(async (request, response) => {
   }
 
   if (request.method === "POST" && requestUrl.pathname === "/api/export") {
+    let body = null;
+    let html = "";
+    let filename = "";
+
     try {
-      const body = await readJsonBody(request);
-      const html = typeof body.html === "string" ? body.html : "";
-      const filename = sanitizeFilename(body.filename);
+      body = await readJsonBody(request);
+      html = typeof body.html === "string" ? body.html : "";
+      filename = sanitizeFilename(body.filename);
       const { pdfBuffer, cleanup } = await exportPdfFromHtml(html);
 
       response.writeHead(200, {
@@ -811,7 +1057,15 @@ const server = http.createServer(async (request, response) => {
         await cleanup();
       });
     } catch (error) {
-      console.error(error);
+      await logServerError(error, "PDF export failed.", {
+        method: request.method,
+        route: requestUrl.pathname,
+        filename,
+        htmlLength: html.length,
+        htmlSha256: createSha256(html),
+        htmlPreview: createTextPreview(html),
+        bodyKeys: body && typeof body === "object" ? Object.keys(body) : []
+      });
       sendJson(response, error.statusCode ?? 500, {
         error: error.message || "PDF export failed."
       });
@@ -844,5 +1098,15 @@ server.listen(PORT, () => {
         error.message || "Unable to initialize automation settings.",
         true
       );
+      void appendAutomationDiagnosticLog({
+        level: "error",
+        message: error.message || "Unable to initialize automation settings.",
+        cause: getServerErrorCause(error, "Unable to initialize automation settings."),
+        error: serializeError(error),
+        context: {
+          operation: "server startup",
+          configPath: CONFIG_PATH
+        }
+      }).catch((logError) => console.error(logError));
     });
 });

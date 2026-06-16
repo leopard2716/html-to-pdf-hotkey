@@ -16,6 +16,9 @@ const uploadBindingCount = document.querySelector("#upload-binding-count");
 const autoStartState = document.querySelector("#auto-start-state");
 const hotkeySummary = document.querySelector("#hotkey-summary");
 const dirtyState = document.querySelector("#dirty-state");
+const refreshLogsButton = document.querySelector("#refresh-logs-button");
+const automationLogs = document.querySelector("#automation-logs");
+const logPath = document.querySelector("#log-path");
 
 const DEFAULT_SAVE_BINDING = {
   hotkey: "Ctrl+Alt+Shift+P",
@@ -135,6 +138,81 @@ function renderListenerStatus(status) {
   } else {
     hotkeySummary.textContent = "No hotkeys configured";
   }
+}
+
+function formatLogDate(value) {
+  if (!value) {
+    return "Unknown time";
+  }
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+
+  return date.toLocaleString();
+}
+
+function renderAutomationLogs(payload) {
+  const entries = Array.isArray(payload.entries) ? payload.entries : [];
+  logPath.textContent = payload.path ? payload.path : "";
+  automationLogs.replaceChildren();
+
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty-log";
+    empty.textContent = "No warnings or errors logged yet.";
+    automationLogs.append(empty);
+    return;
+  }
+
+  for (const entry of entries) {
+    const item = document.createElement("article");
+    item.className = `log-entry log-${entry.level === "warning" ? "warning" : "error"}`;
+
+    const meta = document.createElement("p");
+    meta.className = "log-meta";
+    meta.textContent = `${formatLogDate(entry.timestamp)} · ${entry.source || "automation"} · ${entry.level || "error"}`;
+
+    const message = document.createElement("p");
+    message.className = "log-message";
+    message.textContent = entry.message || "Automation warning/error";
+
+    const cause = document.createElement("p");
+    cause.className = "log-cause";
+    cause.textContent = entry.cause || "Cause was not provided.";
+
+    const details = document.createElement("details");
+    details.className = "log-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "Details";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(
+      {
+        context: entry.context,
+        clipboard: entry.clipboard,
+        error: entry.error,
+        raw: entry.raw
+      },
+      null,
+      2
+    );
+    details.append(summary, pre);
+
+    item.append(meta, message, cause, details);
+    automationLogs.append(item);
+  }
+}
+
+async function refreshAutomationLogs() {
+  const response = await fetch("/api/automation/logs?limit=20");
+  const payload = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(payload.error || "Unable to load automation logs.");
+  }
+
+  renderAutomationLogs(payload);
 }
 
 function updateBindingRowMeta(row, section, index) {
@@ -414,6 +492,12 @@ autoStartState.textContent = automationEnabledInput.checked ? "Enabled" : "Disab
 refreshAutomationConfig().catch((error) => {
   automationStatus.textContent = error.message;
 });
+refreshAutomationLogs().catch((error) => {
+  const empty = document.createElement("p");
+  empty.className = "empty-log";
+  empty.textContent = error.message;
+  automationLogs.replaceChildren(empty);
+});
 
 addSaveBindingButton.addEventListener("click", () => {
   bindingSections.save.container.append(
@@ -464,10 +548,19 @@ startListenerButton.addEventListener("click", () => {
 stopListenerButton.addEventListener("click", () => {
   controlAutomation("stop", stopListenerButton, "Stopping...", "Stop Listener");
 });
+refreshLogsButton.addEventListener("click", () => {
+  refreshAutomationLogs().catch((error) => {
+    const empty = document.createElement("p");
+    empty.className = "empty-log";
+    empty.textContent = error.message;
+    automationLogs.replaceChildren(empty);
+  });
+});
 
 window.setInterval(() => {
   fetch("/api/automation/status")
     .then((response) => response.json())
     .then(renderListenerStatus)
     .catch(() => {});
+  refreshAutomationLogs().catch(() => {});
 }, 5000);
